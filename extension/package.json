@@ -1,0 +1,124 @@
+{
+  "name": "multi-agent-sdk",
+  "displayName": "Multi Agent SDK",
+  "description": "Multi-Agent SDK for Code generation and SDLC",
+  "version": "0.0.1",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "multiAgentSdkContainer",
+          "title": "Agent SDK",
+          "icon": "$(robot)"
+        }
+      ]
+    },
+    "views": {
+      "multiAgentSdkContainer": [
+        {
+          "id": "multiAgentSdkSidebar",
+          "name": "Workspaces",
+          "type": "tree"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "multi-agent-sdk.newChat",
+          "when": "view == multiAgentSdkSidebar",
+          "group": "navigation"
+        },
+        {
+          "command": "multi-agent-sdk.refreshChats",
+          "when": "view == multiAgentSdkSidebar",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "multi-agent-sdk.renameChat",
+          "when": "viewItem == chatThread",
+          "group": "inline"
+        },
+        {
+          "command": "multi-agent-sdk.deleteChat",
+          "when": "viewItem == chatThread",
+          "group": "inline"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "multi-agent-sdk.markPriorityFile",
+          "group": "multiAgentSdk"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "multi-agent-sdk.markPrioritySelection",
+          "group": "multiAgentSdk"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "multi-agent-sdk.newChat",
+        "title": "New Conversation",
+        "icon": "$(add)"
+      },
+      {
+        "command": "multi-agent-sdk.renameChat",
+        "title": "Rename",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "multi-agent-sdk.deleteChat",
+        "title": "Delete",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "multi-agent-sdk.openChat",
+        "title": "Open Chat"
+      },
+      {
+        "command": "multi-agent-sdk.refreshChats",
+        "title": "Refresh",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "multi-agent-sdk.markPriorityFile",
+        "title": "AI: Mark File as High Priority"
+      },
+      {
+        "command": "multi-agent-sdk.markPrioritySelection",
+        "title": "AI: Mark Selection as High Priority"
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run package",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "esbuild ./src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node"
+  },
+  "devDependencies": {
+    "@types/node": "18.x",
+    "@types/node-fetch": "^2.6.13",
+    "@types/vscode": "^1.85.0",
+    "esbuild": "^0.19.11",
+    "typescript": "^5.3.3"
+  },
+  "dependencies": {
+    "@types/ws": "^8.5.10",
+    "node-fetch": "^2.7.0",
+    "ws": "^8.16.0"
+  }
+}
