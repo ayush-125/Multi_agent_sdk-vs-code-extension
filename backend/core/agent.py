@@ -7,6 +7,10 @@ from typing import List, Dict, Any, Optional
 from .tools import Tool
 from .parsing import get_workspace_context, create_book_index
 from .index_db import FileIndexManager
+from dotenv import load_dotenv
+
+# This automatically looks for a local .env file and loads it
+load_dotenv()  
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -128,15 +132,16 @@ class Agent:
             if self.model.startswith("ollama/"):
                 logger.info(f"[{self.name}] Routing explicitly to Local Ollama ({self.model})...")
                 response_msg = await self._call_ollama(full_messages)
-            elif self.openrouter_api_key:
+            elif self.model.startswith("openrouter/"):
+                if not self.openrouter_api_key:
+                    return [{"role": "assistant", "content": "Error: You selected an OpenRouter model, but no OPENROUTER_API_KEY was found. Please create a `.env` file in the `backend/` directory with your API key, or select a local Ollama model."}]
                 try:
                     logger.info(f"[{self.name}] Calling OpenRouter API...")
                     response_msg = await self._call_openrouter(full_messages)
                 except Exception as e:
-                    logger.warning(f"[{self.name}] OpenRouter API failed: {e}. Falling back to Ollama.")
-                    response_msg = await self._call_ollama(full_messages)
+                    return [{"role": "assistant", "content": f"Error: OpenRouter API call failed. Details: {str(e)}"}]
             else:
-                logger.warning(f"[{self.name}] No OPENROUTER_API_KEY found. Defaulting to Ollama.")
+                logger.warning(f"[{self.name}] Unknown model prefix for {self.model}. Defaulting to Ollama.")
                 response_msg = await self._call_ollama(full_messages)
 
             new_messages.append(response_msg)
@@ -182,10 +187,8 @@ class Agent:
             "X-Title": "Multi-Agent SDK",
         }
         
-        model = self.model if self.model != "openrouter/free" else "google/gemma-7b-it:free"
-
         payload = {
-            "model": model,
+            "model": self.model,
             "messages": messages
         }
         if self.tools:
