@@ -149,9 +149,12 @@ class Agent:
             if response_msg.get("tool_calls"):
                 full_messages.append(response_msg)
                 for tool_call in response_msg["tool_calls"]:
-                    function_name = tool_call["function"]["name"]
+                    function_data = tool_call.get("function", {})
+                    function_name = function_data.get("name")
+                    if not function_name:
+                        continue
                     try:
-                        arguments = json.loads(tool_call["function"]["arguments"])
+                        arguments = json.loads(function_data.get("arguments", "{}"))
                     except:
                         arguments = {}
                     

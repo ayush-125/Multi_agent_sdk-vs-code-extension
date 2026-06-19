@@ -23,6 +23,45 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.workspace.registerTextDocumentContentProvider('agent-diff', diffProvider)
     );
 
+    const planProvider = new AgentPlanProvider();
+    context.subscriptions.push(
+        vscode.workspace.registerTextDocumentContentProvider('agent-plan', planProvider)
+    );
+
+    const commentController = vscode.comments.createCommentController('agentPlanComments', 'Plan Feedback');
+    context.subscriptions.push(commentController);
+    commentController.commentingRangeProvider = {
+        provideCommentingRanges: (document: vscode.TextDocument) => {
+            if (document.uri.scheme === 'agent-plan') {
+                return [new vscode.Range(0, 0, document.lineCount - 1, 0)];
+            }
+            return [];
+        }
+    };
+
+    const activeCommentThreads: vscode.CommentThread[] = [];
+
+    context.subscriptions.push(vscode.commands.registerCommand('multi-agent-sdk.createComment', (reply: vscode.CommentReply) => {
+        const thread = reply.thread;
+        const newComment = new PlanComment(reply.text, vscode.CommentMode.Preview, { name: 'You' }, thread, 'canDelete');
+        thread.comments = [...thread.comments, newComment];
+        thread.canReply = false;
+        if (!activeCommentThreads.includes(thread)) {
+            activeCommentThreads.push(thread);
+        }
+    }));
+
+    context.subscriptions.push(vscode.commands.registerCommand('multi-agent-sdk.deleteComment', (comment: PlanComment) => {
+        const thread = comment.parent;
+        if (!thread) return;
+        thread.comments = thread.comments.filter(c => (c as PlanComment).id !== comment.id);
+        if (thread.comments.length === 0) {
+            thread.dispose();
+            const index = activeCommentThreads.indexOf(thread);
+            if (index > -1) activeCommentThreads.splice(index, 1);
+        }
+    }));
+
     const INDEX_URL = 'http://127.0.0.1:8000/api/index_event';
 
     context.subscriptions.push(
@@ -113,14 +152,14 @@ export function activate(context: vscode.ExtensionContext) {
 
         vscode.commands.registerCommand('multi-agent-sdk.newChat', () => {
             if (!currentPanel) {
-                currentPanel = ChatPanel.createOrShow(context.extensionUri, diffProvider, historyProvider);
+                currentPanel = ChatPanel.createOrShow(context.extensionUri, diffProvider, planProvider, historyProvider, activeCommentThreads, commentController);
             }
             currentPanel.startNewChat();
         }),
 
         vscode.commands.registerCommand('multi-agent-sdk.openChat', async (thread: ChatItem) => {
             if (!currentPanel) {
-                currentPanel = ChatPanel.createOrShow(context.extensionUri, diffProvider, historyProvider);
+                currentPanel = ChatPanel.createOrShow(context.extensionUri, diffProvider, planProvider, historyProvider, activeCommentThreads, commentController);
             }
             await currentPanel.loadThread(thread.id, thread.label);
         }),
@@ -212,7 +251,10 @@ class ChatPanel {
         panel: vscode.WebviewPanel,
         extensionUri: vscode.Uri,
         private diffProvider: AgentDiffProvider,
-        private historyProvider: HistoryProvider
+        private planProvider: AgentPlanProvider,
+        private historyProvider: HistoryProvider,
+        private activeCommentThreads: vscode.CommentThread[],
+        private commentController: vscode.CommentController
     ) {
         this._panel = panel;
         ChatPanel.currentPanel = this;
@@ -238,11 +280,40 @@ class ChatPanel {
                     const files = uris.map(uri => ({ path: uri.fsPath, name: path.basename(uri.fsPath) }));
                     this._panel.webview.postMessage({ type: 'filesAttached', files });
                 }
+            } else if (data.type === 'planFeedback') {
+                if (data.status === 'APPROVED') {
+                    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                        this.ws.send(JSON.stringify({ type: 'plan_feedback', thread_id: this._currentThreadId, status: 'APPROVED', content: null }));
+                    }
+                } else {
+                    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                        let compiledFeedback = data.value + '\n\n';
+                        if (this.activeCommentThreads.length > 0) {
+                            compiledFeedback += "--- IN-PLACE COMMENTS ---\n";
+                            for (const thread of this.activeCommentThreads) {
+                                const line = thread.range ? thread.range.start.line + 1 : 1;
+                                for (const comment of thread.comments) {
+                                    const text = typeof comment.body === 'string' ? comment.body : comment.body.value;
+                                    compiledFeedback += `Line ${line}: "${text}"\n`;
+                                }
+                            }
+                            this._clearComments();
+                        }
+                        this.ws.send(JSON.stringify({ type: 'plan_feedback', thread_id: this._currentThreadId, status: 'FEEDBACK', content: compiledFeedback.trim() }));
+                    }
+                }
             }
         }, null, this._disposables);
     }
 
-    public static createOrShow(extensionUri: vscode.Uri, diffProvider: AgentDiffProvider, historyProvider: HistoryProvider) {
+    public static createOrShow(
+        extensionUri: vscode.Uri, 
+        diffProvider: AgentDiffProvider, 
+        planProvider: AgentPlanProvider, 
+        historyProvider: HistoryProvider,
+        activeCommentThreads: vscode.CommentThread[],
+        commentController: vscode.CommentController
+    ) {
         const column = vscode.window.activeTextEditor ? vscode.window.activeTextEditor.viewColumn : undefined;
         const panel = vscode.window.createWebviewPanel(
             'multiAgentSdkChat',
@@ -250,18 +321,29 @@ class ChatPanel {
             column || vscode.ViewColumn.One,
             { enableScripts: true, retainContextWhenHidden: true }
         );
-        return new ChatPanel(panel, extensionUri, diffProvider, historyProvider);
+        return new ChatPanel(panel, extensionUri, diffProvider, planProvider, historyProvider, activeCommentThreads, commentController);
     }
 
     public getCurrentThreadId() { return this._currentThreadId; }
 
+    private _clearComments() {
+        for (const thread of this.activeCommentThreads) {
+            thread.dispose();
+        }
+        this.activeCommentThreads.length = 0;
+    }
+
     public startNewChat() {
         this._currentThreadId = null;
+        this.diffProvider.clear();
+        this._clearComments();
         this._panel.webview.postMessage({ type: 'loadThread', messages: [] });
     }
 
     public async loadThread(threadId: string, title: string) {
         this._currentThreadId = threadId;
+        this.diffProvider.clear();
+        this._clearComments();
         this._panel.title = title;
         try {
             const res = await fetch(`${API_URL}/${threadId}`);
@@ -278,6 +360,9 @@ class ChatPanel {
             this.ws.on('open', () => this._sendPayload(prompt, payload));
             this.ws.on('message', (msg: string) => this._handleMessage(msg));
             this.ws.on('error', () => {
+                this._panel.webview.postMessage({ type: 'error', value: 'Backend disconnected.' });
+            });
+            this.ws.on('close', () => {
                 this._panel.webview.postMessage({ type: 'error', value: 'Backend disconnected.' });
             });
         } else {
@@ -306,6 +391,13 @@ class ChatPanel {
     private _handleMessage(message: string) {
         try {
             const data = JSON.parse(message);
+            
+            // Capture thread_id immediately if this is a new chat
+            if (data.thread_id && !this._currentThreadId) {
+                this._currentThreadId = data.thread_id;
+                this.historyProvider.refresh();
+            }
+
             if (data.type === 'diff') {
                 const originalUri = vscode.Uri.parse(`agent-diff:${data.file}-original`);
                 const proposedUri = vscode.Uri.parse(`agent-diff:${data.file}-proposed`);
@@ -313,10 +405,15 @@ class ChatPanel {
                 this.diffProvider.update(proposedUri, data.newCode || '');
                 vscode.commands.executeCommand('vscode.diff', originalUri, proposedUri, `Proposed Change: ${data.file}`);
             } else if (data.type === 'reply') {
-                if (!this._currentThreadId) {
-                    this._currentThreadId = data.thread_id;
-                    this.historyProvider.refresh();
-                }
+                this._panel.webview.postMessage(data);
+            } else if (data.type === 'plan_review') {
+                const uri = vscode.Uri.parse('agent-plan:Proposed_Plan.md');
+                this.planProvider.update(data.value);
+                vscode.workspace.openTextDocument(uri).then(doc => {
+                    vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true });
+                });
+                this._panel.webview.postMessage({ type: 'plan_review_ui' });
+            } else if (data.type === 'progress') {
                 this._panel.webview.postMessage(data);
             } else {
                 this._panel.webview.postMessage(data);
@@ -413,6 +510,7 @@ class ChatPanel {
             <div class="chat-container" id="chat">
                 <div class="message agent-msg"><strong>Architect:</strong><br>Ready!</div>
             </div>
+            <div id="progress-container" class="status-text" style="margin-bottom: 10px;"></div>
             <div class="status-text" id="status"></div>
             
             <div class="input-area">
@@ -421,6 +519,7 @@ class ChatPanel {
                 <textarea id="prompt" placeholder="Ask the agent..."></textarea>
                 <div style="display: flex; gap: 8px;">
                     <button id="send-btn" style="flex: 1;">Send to Architect</button>
+                    <button id="approve-plan-btn" style="flex: 1; display: none; background: #10b981; color: white;">Approve Plan</button>
                     <button id="abort-btn">Abort</button>
                 </div>
             </div>
@@ -500,9 +599,18 @@ class ChatPanel {
                 document.getElementById('attach-btn').addEventListener('click', () => vscode.postMessage({ type: 'attachFile' }));
                 document.getElementById('clear-priority-btn').addEventListener('click', () => vscode.postMessage({ type: 'clearPriorityTargets' }));
 
+                let isReviewingPlan = false;
+                const progressContainer = document.getElementById('progress-container');
+                const approveBtn = document.getElementById('approve-plan-btn');
+
                 document.getElementById('send-btn').addEventListener('click', () => {
                     const text = promptInput.value.trim();
-                    if (text || stagedFiles.length > 0) {
+                    if (isReviewingPlan && text) {
+                        vscode.postMessage({ type: 'planFeedback', status: 'FEEDBACK', value: text });
+                        appendMessage('user', text);
+                        promptInput.value = '';
+                        status.textContent = 'Refining plan...';
+                    } else if (!isReviewingPlan && (text || stagedFiles.length > 0)) {
                         appendMessage('user', text, stagedFiles);
                         status.textContent = 'Connecting...';
                         document.getElementById('abort-btn').style.display = 'block';
@@ -518,6 +626,15 @@ class ChatPanel {
                         stagedFiles = [];
                         renderStagedFiles();
                     }
+                });
+
+                approveBtn.addEventListener('click', () => {
+                    isReviewingPlan = false;
+                    approveBtn.style.display = 'none';
+                    document.getElementById('send-btn').style.display = 'none';
+                    document.getElementById('abort-btn').style.display = 'block';
+                    status.textContent = 'Executing approved plan...';
+                    vscode.postMessage({ type: 'planFeedback', status: 'APPROVED' });
                 });
 
                 document.getElementById('abort-btn').addEventListener('click', () => {
@@ -541,8 +658,22 @@ class ChatPanel {
                         case 'status':
                             status.textContent = data.value;
                             break;
+                        case 'progress':
+                            progressContainer.innerHTML = \`<i>\${data.value}</i>\`;
+                            break;
+                        case 'plan_review_ui':
+                            status.textContent = 'Plan generated. You can highlight text to leave comments, or provide feedback below.';
+                            document.getElementById('abort-btn').style.display = 'none';
+                            document.getElementById('send-btn').style.display = 'block';
+                            approveBtn.style.display = 'block';
+                            isReviewingPlan = true;
+                            progressContainer.innerHTML = '';
+                            break;
                         case 'reply':
                             status.textContent = '';
+                            progressContainer.innerHTML = '';
+                            isReviewingPlan = false;
+                            approveBtn.style.display = 'none';
                             document.getElementById('abort-btn').style.display = 'none';
                             document.getElementById('send-btn').style.display = 'block';
                             appendMessage('assistant', data.value);
@@ -557,6 +688,9 @@ class ChatPanel {
                             break;
                         case 'error':
                             status.textContent = '';
+                            progressContainer.innerHTML = '';
+                            isReviewingPlan = false;
+                            approveBtn.style.display = 'none';
                             document.getElementById('abort-btn').style.display = 'none';
                             document.getElementById('send-btn').style.display = 'block';
                             const errDiv = document.createElement('div');
@@ -579,6 +713,33 @@ class AgentDiffProvider implements vscode.TextDocumentContentProvider {
     private _documents = new Map<string, string>();
     provideTextDocumentContent(uri: vscode.Uri): string { return this._documents.get(uri.path) || ''; }
     update(uri: vscode.Uri, content: string) { this._documents.set(uri.path, content); this.onDidChangeEmitter.fire(uri); }
+    clear() { this._documents.clear(); }
+}
+
+class AgentPlanProvider implements vscode.TextDocumentContentProvider {
+    public onDidChangeEmitter = new vscode.EventEmitter<vscode.Uri>();
+    onDidChange = this.onDidChangeEmitter.event;
+    private content = '';
+    provideTextDocumentContent(uri: vscode.Uri): string { return this.content; }
+    update(content: string) { this.content = content; this.onDidChangeEmitter.fire(vscode.Uri.parse('agent-plan:Proposed_Plan.md')); }
+}
+
+let commentId = 1;
+class PlanComment implements vscode.Comment {
+    id: number;
+    label: string | undefined;
+    savedBody: string | vscode.MarkdownString;
+    constructor(
+        public body: string | vscode.MarkdownString,
+        public mode: vscode.CommentMode,
+        public author: vscode.CommentAuthorInformation,
+        public parent?: vscode.CommentThread,
+        public contextValue?: string
+    ) {
+        this.id = ++commentId;
+        this.savedBody = this.body;
+        this.label = 'User';
+    }
 }
 
 export function deactivate() {}

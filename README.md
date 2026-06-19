@@ -1,16 +1,21 @@
 # Multi-Agent SDK
 
-A powerful Multi-Agent Software Development Life Cycle (SDLC) SDK and VS Code Extension that provides an intelligent, context-aware AI assistant right in your editor. This tool allows you to collaborate with AI agents to generate code, refactor existing files, run terminal commands, and perform complex tasks using advanced context management.
+A powerful, Enterprise-Grade Multi-Agent Software Development Life Cycle (SDLC) SDK and VS Code Extension. This system provides a fully decoupled, context-aware AI assistant right in your editor. It utilizes an advanced "Brain and Body" architecture to delegate tasks to specialized Tool Packages, ensuring state-of-the-art accuracy and context preservation.
 
 ## Features
 
-- **Interactive VS Code Extension**: A seamless webview-based chat interface right within Visual Studio Code.
-- **High-Priority Intentional Context**: Mark specific files or code selections as "High Priority" so the AI strictly focuses on them.
-- **Multi-Model Support**: Use cloud-based models via OpenRouter (e.g., Anthropic, OpenAI) or fully local, privacy-first models via Ollama (e.g., `qwen2.5-coder:7b`, `llama3:8b`).
-- **Autonomous Tool Execution**: The agent can read files, write and replace code, search the web (DuckDuckGo), execute terminal commands, and handle massive log outputs dynamically.
-- **SOTA Context Management**: Uses Vectorless RAG with semantic chunking to handle massive files and long conversation histories without running into token limits or context degradation.
-- **Atomic Aborts & Safe Rollbacks**: Any file changes made by the AI during a turn are backed up and can be instantly rolled back if the task is aborted or errors occur.
-- **Diff Previews**: Proposed code changes are shown using a VS Code Diff Editor before you choose to accept them.
+- **Decoupled Cognitive Architecture**: A central "Orchestrator" brain delegates sub-tasks to independent, specialized Tool Packages (the "Body").
+- **Enterprise-Grade Reviewers**: Both the Orchestrator and every Tool Package operate within a 3-loop cognitive cycle. An internal "Reviewer" agent audits outputs against strict SOTA heuristics before they are finalized.
+- **Dynamic Context Tree (Zero Token Explosion)**: Massive tool outputs, deep conversation histories, and raw data dumps are automatically compressed and saved to a Hybrid SQLite vault (`context_nodes`). The Orchestrator interacts with tiny `[NODE: key]` pointers instead of bloating the active context window.
+- **Specialized Tool Packages**:
+  - `Code Tools`: Automates codebase analysis, terminal execution, and precise file modifications (routed to strong local coding models like `qwen2.5-coder:7b`).
+  - `Web Tools`: Scrapes the internet using `beautifulsoup4` and `duckduckgo_search`.
+  - `Document Tools`: Extracts structured data from PDFs (`pdfplumber`) and Office/HTML docs (`markitdown`).
+  - `Image Tools`: Extracts text from images via local OCR (`pytesseract`).
+  - `Content Tools`: Generates syntactically correct Mermaid diagrams and LaTeX.
+  - `Planner`: Breaks down massive instructions into logical steps using reasoning models.
+- **Interactive VS Code Extension**: Seamless webview-based chat interface inside Visual Studio Code.
+- **Multi-Model Routing**: Supports cloud-based models via OpenRouter (e.g., Anthropic, OpenAI) or fully local, privacy-first models via Ollama.
 
 ## Architecture
 
@@ -19,21 +24,21 @@ The project is split into two primary components:
 ### 1. VS Code Extension (`/extension`)
 Written in TypeScript, the extension provides the UI and IDE integrations.
 - **Chat Panel**: A React-like vanilla JS webview communicating via WebSockets.
-- **Workspace Watcher**: Listens for file saves, renames, and deletions to keep the backend semantic index updated.
+- **Workspace Watcher**: Listens for file saves, renames, and deletions.
 - **Context Menus**: Right-click context menus in the explorer and editor to quickly attach files or selections to the active agent session.
 
 ### 2. Python Backend Server (`/backend`)
-A FastAPI-based local server that orchestrates the AI agents and handles tools.
-- **Agent Orchestrator (`core/agent.py`)**: Manages the prompt building, tool calling loop, and context window compression.
-- **Vectorless File Indexing (`core/index_db.py`, `core/parsing.py`)**: Automatically chunks large files and generates 1-sentence semantic summaries using an asynchronous LLM worker. 
-- **Tool Suite (`core/tools.py`)**: Provides the agent with capabilities such as executing terminal commands (`run_terminal_command`), reading files, and writing file edits securely.
-- **Session Manager (`core/sessions.py`)**: Backs up conversational turns in SQLite databases (`.agent_sessions.db` and `.agent_index.db`).
+A FastAPI-based local server built on a decoupled, asynchronous multi-agent design.
+- **The Brain (`core/orchestrator.py`)**: The central routing logic that analyzes the user's intent and delegates tasks over a Hybrid SQLite Task Bus.
+- **The Body (`core/tool_packages/`)**: Independent, specialized agents that process instructions in isolation, review their own work, and return highly distilled insights.
+- **Context Management (`core/sessions.py` & `core/tool_packages/communication.py`)**: Manages the SQLite vault, swapping heavy raw data out of RAM and replacing it with semantic pointers.
 
 ## Setup & Installation
 
 ### Prerequisites
 - Node.js & npm (for the extension)
 - Python 3.10+ (for the backend)
+- System OCR: `sudo apt-get install tesseract-ocr` (for Image Tools)
 - (Optional) [Ollama](https://ollama.com/) running locally for local models.
 
 ### Backend Setup
@@ -66,13 +71,4 @@ A FastAPI-based local server that orchestrates the AI agents and handles tools.
    ```bash
    npm run compile
    ```
-4. Open the project in VS Code and press `F5` to start debugging the extension, or package it into a `.vsix` file using `vsce`.
-
-## Usage
-Once the extension is installed and the backend is running:
-1. Open the **Agent SDK** panel from the VS Code Activity Bar.
-2. Click **New Conversation**.
-3. Select your desired model (OpenRouter or Ollama) from the dropdown.
-4. Right-click any file in the explorer and select **AI: Mark File as High Priority** to attach it to the context, or highlight text in the editor and choose **AI: Mark Selection as High Priority**.
-5. Type your request and click **Send to Architect**.
-
+4. Open the project in VS Code and press `F5` to start debugging the extension.

@@ -8,16 +8,16 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
-from core.agent import Agent
+from core.base_agent import BaseAgent
+from core.orchestrator import Orchestrator
 from core.sessions import SessionManager
 from core.tools import get_default_tools
 from core.parsing import get_workspace_context, create_book_index, semantic_chunk_file
 from core.index_db import FileIndexManager
-from pydantic import BaseModel
-import os
 
 index_manager = FileIndexManager()
 _ACTIVE_TASKS = {}
+_PENDING_PLAN_REVIEWS = {}
 
 class IndexEvent(BaseModel):
     action: str
@@ -33,8 +33,11 @@ async def generate_file_summary(file_path: str):
         if not file_path.endswith(('.py', '.js', '.ts', '.tsx', '.jsx', '.html', '.css', '.go', '.rs')):
             return
             
-        with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
-            lines = f.readlines()
+        def read_file(path):
+            with open(path, 'r', encoding='utf-8', errors='replace') as f:
+                return f.readlines()
+        
+        lines = await asyncio.to_thread(read_file, file_path)
         
         # If file is massive, we also build its Hybrid Vectorless Index
         if len(lines) > 500:
@@ -44,30 +47,28 @@ async def generate_file_summary(file_path: str):
             for idx, chunk in enumerate(chunks):
                 chunk_text = chunk['text']
                 # Summarize this specific chunk
-                summarizer = Agent(
+                summarizer = BaseAgent(
                     name="ChunkSummarizer",
                     instructions="You are a codebase analyzer. Respond ONLY with a 1-sentence Semantic Purpose of this code section.",
-                    model="openrouter/free", 
-                    tools=[]
+                    model="openrouter/free"
                 )
-                chunk_resp = await summarizer.run([{"role": "user", "content": f"Summarize this code chunk:\n\n{chunk_text[:1000]}"}]) # Limit to 1000 chars for summary
-                chunk_summary = chunk_resp[-1].get("content", "").strip().strip('"').strip("'")
+                chunk_resp = await summarizer.call_llm([{"role": "user", "content": f"Summarize this code chunk:\n\n{chunk_text[:1000]}"}]) # Limit to 1000 chars for summary
+                chunk_summary = (chunk_resp.get("content") or "").strip().strip('"').strip("'")
                 
                 index_manager.insert_chunk(file_path, idx, chunk['start'], chunk['end'], chunk_summary)
             
         content = "".join(lines[:300]) # First 300 lines for the main file summary
         
-        summarizer = Agent(
+        summarizer = BaseAgent(
             name="FileSummarizer",
             instructions="You are a codebase analyzer. Respond ONLY with a single sentence Semantic Purpose of this code file. Do not use quotes or introductory text.",
-            model="openrouter/free", # fast free model
-            tools=[]
+            model="openrouter/free"
         )
-        new_messages = await summarizer.run([{"role": "user", "content": f"Summarize the purpose of this file:\n\n{content}"}])
-        final_summary = new_messages[-1].get("content", "").strip().strip('"').strip("'")
+        new_messages = await summarizer.call_llm([{"role": "user", "content": f"Summarize the purpose of this file:\n\n{content}"}])
+        final_summary = (new_messages.get("content") or "").strip().strip('"').strip("'")
         
         if final_summary and not final_summary.startswith("Error"):
-            mtime = os.path.getmtime(file_path)
+            mtime = await asyncio.to_thread(os.path.getmtime, file_path)
             index_manager.update_summary(file_path, final_summary, mtime)
     except Exception as e:
         logger.error(f"Failed to generate file summary for {file_path}: {e}")
@@ -77,15 +78,14 @@ logger = logging.getLogger(__name__)
 
 async def generate_message_summary(message_id: int, content: str, model_choice: str):
     """Asynchronous worker to generate a fast semantic title for a user prompt."""
-    summarizer = Agent(
+    summarizer = BaseAgent(
         name="Summarizer",
         instructions="You are a title generator. Respond ONLY with a 5-7 word title. Do not use quotes or introductory text.",
-        model=model_choice,
-        tools=[]
+        model=model_choice
     )
     try:
-        new_messages = await summarizer.run([{"role": "user", "content": f"Summarize this query in 5 to 7 words:\n\n{content}"}])
-        final_summary = new_messages[-1].get("content", "").strip().strip('"').strip("'")
+        new_messages = await summarizer.call_llm([{"role": "user", "content": f"Summarize this query in 5 to 7 words:\n\n{content}"}])
+        final_summary = (new_messages.get("content") or "").strip().strip('"').strip("'")
         if final_summary and not final_summary.startswith("Error"):
             session_manager.update_message_summary(message_id, final_summary)
     except Exception as e:
@@ -100,6 +100,12 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.on_event("startup")
+async def startup_event():
+    from core.tools import rollback_turn_backups
+    logging.info("Checking for incomplete rollback journals...")
+    rollback_turn_backups(recover=True)
 
 @app.post("/api/index_event")
 async def handle_index_event(event: IndexEvent):
@@ -116,6 +122,12 @@ session_manager = SessionManager()
 @app.websocket("/ws/run")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
+    ws_lock = asyncio.Lock()
+    
+    async def safe_send(text: str):
+        async with ws_lock:
+            await websocket.send_text(text)
+
     try:
         while True:
             data_text = await websocket.receive_text()
@@ -125,7 +137,16 @@ async def websocket_endpoint(websocket: WebSocket):
                     thread_id = data.get("thread_id")
                     if thread_id in _ACTIVE_TASKS:
                         _ACTIVE_TASKS[thread_id].cancel()
-                        await websocket.send_text(json.dumps({"type": "status", "value": "Aborting..."}))
+                        await safe_send(json.dumps({"type": "status", "value": "Aborting..."}))
+                    continue
+                
+                if data.get("type") == "plan_feedback":
+                    thread_id = data.get("thread_id")
+                    if thread_id in _PENDING_PLAN_REVIEWS:
+                        _PENDING_PLAN_REVIEWS[thread_id].set_result({
+                            "status": data.get("status"),
+                            "content": data.get("content")
+                        })
                     continue
                 
                 prompt = data.get("prompt", "")
@@ -142,12 +163,28 @@ async def websocket_endpoint(websocket: WebSocket):
                     
                 async def process_prompt(thread_id, prompt, model_choice, priority_targets, attached_files):
                     try:
-                        # We instantiate the agent per request to respect UI model toggles
-                        architect_agent = Agent(
-                            name="Architect",
-                            instructions="You are a senior multi-agent SDLC architect. Write clean, efficient code and explain your reasoning clearly. Use tools when necessary.",
+                        async def send_status(msg_type: str, value: str):
+                            try:
+                                await safe_send(json.dumps({"type": msg_type, "value": value, "thread_id": thread_id}))
+                            except Exception as e:
+                                logging.error(f"Error sending status: {e}")
+
+                        async def wait_for_feedback() -> dict:
+                            loop = asyncio.get_running_loop()
+                            fut = loop.create_future()
+                            _PENDING_PLAN_REVIEWS[thread_id] = fut
+                            try:
+                                feedback_data = await fut
+                                return feedback_data
+                            finally:
+                                _PENDING_PLAN_REVIEWS.pop(thread_id, None)
+
+                        # We instantiate the Orchestrator per request to respect UI model toggles
+                        orchestrator = Orchestrator(
+                            session_manager=session_manager,
                             model=model_choice,
-                            tools=get_default_tools()
+                            status_callback=send_status,
+                            wait_for_feedback=wait_for_feedback
                         )
                         
                         # Update memory FIRST with the pure user prompt
@@ -161,13 +198,14 @@ async def websocket_endpoint(websocket: WebSocket):
                         asyncio.create_task(generate_message_summary(user_msg_id, prompt, model_choice))
                         
                         # Send a processing status
-                        await websocket.send_text(json.dumps({"type": "status", "value": f"Architect ({model_choice}) is planning..."}))
+                        await send_status("status", f"Architect ({model_choice}) is planning...")
                         
                         # Run the agent natively
                         from core.tools import rollback_turn_backups, clear_turn_backups
                         
-                        agent_task = asyncio.create_task(architect_agent.run(
-                            session_manager.get_history(thread_id), 
+                        agent_task = asyncio.create_task(orchestrator.run(
+                            thread_id=thread_id,
+                            messages=session_manager.get_history(thread_id), 
                             priority_targets=priority_targets
                         ))
                         _ACTIVE_TASKS[thread_id] = agent_task
@@ -177,7 +215,10 @@ async def websocket_endpoint(websocket: WebSocket):
                         except asyncio.CancelledError:
                             logging.info(f"Task for thread {thread_id} was aborted by user.")
                             rollback_turn_backups(thread_id)
-                            await websocket.send_text(json.dumps({"type": "error", "value": "Operation aborted. Files safely rolled back."}))
+                            try:
+                                await safe_send(json.dumps({"type": "error", "value": "Operation aborted. Files safely rolled back."}))
+                            except Exception:
+                                pass
                             return
                         finally:
                             if thread_id in _ACTIVE_TASKS:
@@ -203,22 +244,38 @@ async def websocket_endpoint(websocket: WebSocket):
                             final_response_text = "Task completed using tools."
                         
                         # Send the final response to the UI
-                        await websocket.send_text(json.dumps({"type": "reply", "value": final_response_text, "thread_id": thread_id}))
+                        await safe_send(json.dumps({"type": "reply", "value": final_response_text, "thread_id": thread_id}))
                     except Exception as e:
                         logging.error(f"Error in process_prompt: {e}")
-                        await websocket.send_text(json.dumps({"type": "error", "value": f"Server Error: {str(e)}"}))
+                        try:
+                            await safe_send(json.dumps({"type": "error", "value": f"Server Error: {str(e)}"}))
+                        except Exception:
+                            pass
 
                 # Spawn the task so we don't block the receive_text loop!
                 asyncio.create_task(process_prompt(thread_id, prompt, model_choice, priority_targets, attached_files))
 
             except json.JSONDecodeError:
-                await websocket.send_text(json.dumps({"type": "error", "value": "Invalid JSON format received."}))
+                await safe_send(json.dumps({"type": "error", "value": "Invalid JSON format received."}))
             except Exception as e:
                 logging.error(f"Error in websocket loop: {e}")
-                await websocket.send_text(json.dumps({"type": "error", "value": f"Server Error: {str(e)}"}))
+                await safe_send(json.dumps({"type": "error", "value": f"Server Error: {str(e)}"}))
             
     except WebSocketDisconnect:
-        logging.info("Client disconnected")
+        logging.info("Client disconnected. Aborting any active tasks...")
+        try:
+            from core.tools import rollback_turn_backups
+            for tid, task in _ACTIVE_TASKS.items():
+                task.cancel()
+                rollback_turn_backups(tid)
+            _ACTIVE_TASKS.clear()
+            
+            for tid, fut in _PENDING_PLAN_REVIEWS.items():
+                if not fut.done():
+                    fut.cancel()
+            _PENDING_PLAN_REVIEWS.clear()
+        except Exception as e:
+            logging.error(f"Error during disconnect cleanup: {e}")
 
 @app.get("/api/threads")
 async def get_threads():

@@ -5,3 +5,7 @@ python-dotenv
 duckduckgo-search
 markitdown
 httpx
+beautifulsoup4
+pdfplumber
+pytesseract
+Pillow

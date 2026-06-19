@@ -48,8 +48,11 @@ def semantic_chunk_file(file_path: str, max_lines: int = 500) -> List[Dict[str, 
     """Chunks a file logically using AST to avoid splitting classes/functions."""
     ext = os.path.splitext(file_path)[1]
     
-    with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
-        lines = f.readlines()
+    try:
+        with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        return []
         
     chunks = []
     

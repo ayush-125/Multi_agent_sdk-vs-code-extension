@@ -59,14 +59,39 @@ def search_web(query: str) -> str:
 import subprocess
 import uuid
 import os
+import json
 
 _LOG_CACHE = {}
 _TURN_BACKUPS = {}
 _ACTIVE_PROCESSES = []
+JOURNAL_FILE = ".rollback_journal.json"
 
-def rollback_turn_backups(thread_id: str = None):
+def _save_journal():
+    try:
+        with open(JOURNAL_FILE, 'w', encoding='utf-8') as f:
+            json.dump(_TURN_BACKUPS, f)
+    except Exception as e:
+        logger.error(f"Failed to save rollback journal: {e}")
+
+def _clear_journal():
+    try:
+        if os.path.exists(JOURNAL_FILE):
+            os.remove(JOURNAL_FILE)
+    except Exception as e:
+        logger.error(f"Failed to clear rollback journal: {e}")
+
+def rollback_turn_backups(thread_id: str = None, recover: bool = False):
     """Restores all file backups made during the current turn, undoing partial LLM edits."""
-    global _TURN_BACKUPS, _ACTIVE_PROCESSES
+    global _TURN_BACKUPS, _ACTIVE_PROCESSES, _LOG_CACHE
+    
+    if recover:
+        try:
+            if os.path.exists(JOURNAL_FILE):
+                with open(JOURNAL_FILE, 'r', encoding='utf-8') as f:
+                    _TURN_BACKUPS = json.load(f)
+        except Exception as e:
+            logger.error(f"Failed to load journal for recovery: {e}")
+            
     for file_path, original_content in _TURN_BACKUPS.items():
         try:
             if original_content is None:
@@ -87,18 +112,22 @@ def rollback_turn_backups(thread_id: str = None):
     # Clear backups after rollback
     _TURN_BACKUPS.clear()
     _ACTIVE_PROCESSES.clear()
+    _LOG_CACHE.clear()
+    _clear_journal()
 
 def clear_turn_backups(thread_id: str = None):
     """Clears the backup cache at the end of a successful turn."""
-    global _TURN_BACKUPS, _ACTIVE_PROCESSES
+    global _TURN_BACKUPS, _ACTIVE_PROCESSES, _LOG_CACHE
     _TURN_BACKUPS.clear()
     _ACTIVE_PROCESSES.clear()
+    _LOG_CACHE.clear()
+    _clear_journal()
 
 def run_terminal_command(command: str) -> str:
     """Executes a bash command and intercepts massive outputs to prevent token explosion. Returns a Log ID if output is huge."""
     global _ACTIVE_PROCESSES
     try:
-        proc = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace')
         _ACTIVE_PROCESSES.append(proc)
         
         try:
@@ -193,6 +222,45 @@ def read_file_section(file_path: str, start_line: int, end_line: int) -> str:
     except Exception as e:
         return f"Error reading file section: {e}"
 
+def _verify_syntax(file_path: str) -> str:
+    """Verifies syntax using language-specific tools if available."""
+    import ast
+    ext = os.path.splitext(file_path)[1].lower()
+    
+    try:
+        if ext == '.py':
+            with open(file_path, 'r', encoding='utf-8') as f:
+                content = f.read()
+            ast.parse(content)
+            return None
+        elif ext == '.js':
+            res = subprocess.run(["node", "--check", file_path], capture_output=True, text=True)
+            if res.returncode != 0:
+                return res.stderr
+        elif ext in ['.ts', '.tsx']:
+            res = subprocess.run(["tsc", "--noEmit", file_path], capture_output=True, text=True)
+            if res.returncode != 0:
+                return res.stdout
+        elif ext in ['.cpp', '.c']:
+            res = subprocess.run(["g++", "-fsyntax-only", file_path], capture_output=True, text=True)
+            if res.returncode != 0:
+                return res.stderr
+        elif ext == '.java':
+            res = subprocess.run(["javac", file_path], capture_output=True, text=True)
+            if res.returncode != 0:
+                return res.stderr
+        elif ext == '.sh':
+            res = subprocess.run(["bash", "-n", file_path], capture_output=True, text=True)
+            if res.returncode != 0:
+                return res.stderr
+    except SyntaxError as e:
+        return str(e)
+    except Exception:
+        # If compiler isn't installed or file missing, ignore
+        pass
+        
+    return None
+
 def write_to_file(file_path: str, content: str) -> str:
     """Creates a new file or overwrites an existing file with the given content."""
     try:
@@ -203,12 +271,24 @@ def write_to_file(file_path: str, content: str) -> str:
                     _TURN_BACKUPS[file_path] = f.read()
             else:
                 _TURN_BACKUPS[file_path] = None # Mark for deletion on rollback
+            _save_journal()
                 
         # Create directories if they don't exist
         os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
         
         with open(file_path, 'w', encoding='utf-8') as f:
             f.write(content)
+            
+        syntax_error = _verify_syntax(file_path)
+        if syntax_error:
+            # Revert the file immediately and throw the error
+            if _TURN_BACKUPS[file_path] is None:
+                os.remove(file_path)
+            else:
+                with open(file_path, 'w', encoding='utf-8') as f:
+                    f.write(_TURN_BACKUPS[file_path])
+            return f"Syntax Error caught during write. You must fix this:\n{syntax_error}"
+            
         return f"Successfully wrote to {file_path}"
     except Exception as e:
         return f"Error writing to file: {e}"
@@ -227,11 +307,19 @@ def replace_file_content(file_path: str, target_content: str, replacement_conten
             
         if file_path not in _TURN_BACKUPS:
             _TURN_BACKUPS[file_path] = content
+            _save_journal()
             
         new_content = content.replace(target_content, replacement_content)
         
         with open(file_path, 'w', encoding='utf-8') as f:
             f.write(new_content)
+            
+        syntax_error = _verify_syntax(file_path)
+        if syntax_error:
+            # Revert the file immediately and throw the error
+            with open(file_path, 'w', encoding='utf-8') as f:
+                f.write(_TURN_BACKUPS[file_path])
+            return f"Syntax Error caught during replacement. You must fix this:\n{syntax_error}"
             
         return f"Successfully replaced content in {file_path}"
     except Exception as e:

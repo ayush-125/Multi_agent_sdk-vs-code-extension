@@ -31,6 +31,19 @@
       ]
     },
     "menus": {
+      "comments/commentThread/context": [
+        {
+          "command": "multi-agent-sdk.createComment",
+          "group": "inline",
+          "when": "commentThreadIsEmpty"
+        }
+      ],
+      "comments/comment/title": [
+        {
+          "command": "multi-agent-sdk.deleteComment",
+          "group": "navigation"
+        }
+      ],
       "view/title": [
         {
           "command": "multi-agent-sdk.newChat",
@@ -100,6 +113,16 @@
       {
         "command": "multi-agent-sdk.markPrioritySelection",
         "title": "AI: Mark Selection as High Priority"
+      },
+      {
+        "command": "multi-agent-sdk.createComment",
+        "title": "Save Comment",
+        "icon": "$(check)"
+      },
+      {
+        "command": "multi-agent-sdk.deleteComment",
+        "title": "Delete Comment",
+        "icon": "$(trash)"
       }
     ]
   },

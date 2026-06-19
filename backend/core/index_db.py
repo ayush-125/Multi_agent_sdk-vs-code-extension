@@ -1,6 +1,6 @@
 import sqlite3
 import os
-from typing import Dict, Optional
+from typing import Dict, Optional, List, Any
 
 class FileIndexManager:
     def __init__(self, db_path: str = ".agent_index.db"):
